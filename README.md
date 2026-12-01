@@ -17,9 +17,19 @@
 |---|---|
 | 试折轮廓与短单工票 | `GET /api/datasets` 查询，`POST /api/datasets` 按内容哈希登记 CSV |
 | 单压机班次计划 | `POST /api/runs` 提交异步计算，`GET /api/runs/{id}` 读取状态、结果和指标 |
+| 工票开压 | `POST /api/runs/{id}/press` 开始压机走台，`GET /api/presses` 查询已开压工票 |
 | 交样可行性 | `GET /api/domain/crease-press-board/{run_id}` 提供下游结构化数据，`GET /api/runs/{id}/csv` 导出明细 |
 | 换模与走台班次表 | `POST /api/runs/{id}/review` 复核签发，`GET /api/runs/{id}/handoff.csv` 导出已签发项目 |
-| 审计 | `GET /api/audit` 读取导入、计算、签发、退回记录 |
+| 审计 | `GET /api/audit` 读取导入、计算、开压、签发、退回记录 |
+
+## 班中补测与重算
+
+工票开压后（`POST /api/runs/{id}/press`），夹具补测值随新计算单提交：`POST /api/runs` 附带 `base_run_id`、`remeasurement`（逐套夹具替换 `thickness / channel / depth / rebound / offset`）。
+
+- 补测值替换对应夹具旧轮廓，重新分族并重排本班。
+- 已开压工票保留原夹具和时段，照扣压次；新班次表与交接接口均能查到原工票（`linked`、`pressed`）。
+- 未开压短单按新分族与逐项允差排进剩余班次，逾时留到下班。
+- 补测与开压同时提交时，旧工票须按新分族和允差复核通过才可开压，无需等待新班次表；重算完成前已开压的工票会被并入新班次表。
 
 ## 模型与输入
 
@@ -78,7 +88,8 @@ curl -fsS http://127.0.0.1:19532/api/auth/login \
 
 1. 导入 尺屿纸艺_crease-press-board_2026-11-29.csv，核对历史试条、夹具余次与短单交样时限。
 2. 运行消息传递计划，检查连续走台免换模和预留压次。
-3. 回看逾时、压次不足与独立试压的未排单项，签发本班工票。
+3. 开压一张工票后补测夹具轮廓，按 `base_run_id` 提交重算，核对已开压工票的原夹具与时段。
+4. 回看逾时、压次不足与独立试压的未排单项，签发本班工票。
 
 ## 维护
 

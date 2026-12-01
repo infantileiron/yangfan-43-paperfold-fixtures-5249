@@ -12,6 +12,7 @@ from src.constants.workflow import Stage
 from src.models.base import new_id, utcnow
 from src.models.dataset import Dataset
 from src.models.run import Run
+from src.services import presses
 from src.services.audit import record
 from src.services.exports import result_keys
 from src.utils.csv_data import render_csv
@@ -19,6 +20,7 @@ from src.utils.csv_data import render_csv
 log = logging.getLogger(__name__)
 LEASE = timedelta(minutes=10)
 MAX_ATTEMPTS = 3
+LATE_MESSAGE = "计算期间有新工票开压，请重算本班以纳入已开压工票。"
 
 
 def claim():
@@ -43,7 +45,15 @@ def claim():
         run.started_at = utcnow()
         run.attempts += 1
         dataset = db.get(Dataset, run.dataset_id)
-        return run.id, run.lease, run.parameter, dataset.rows
+        carried = {item["sample_id"]: item for item in (run.carried or [])}
+        if run.root_run_id:
+            # Tickets opened after this run was queued still belong on the recomputed table.
+            for item in presses.chain(db, run.root_run_id):
+                carried[item.sample_id] = dict(sample_id=item.sample_id, fixture=item.fixture, presses=item.presses,
+                                               due=item.due, start=item.start, finish=item.finish, setup=item.setup,
+                                               origin_run_id=item.run_id, origin_decision=item.origin_decision)
+        return (run.id, run.lease, run.parameter, dataset.rows, run.measurement or [], list(carried.values()),
+                run.root_run_id)
 
 
 def verify_result(result):
@@ -61,31 +71,70 @@ def verify_result(result):
     return result
 
 
+def _late(root_run_id, known, run_id):
+    """Tickets opened against this shift that the running schedule has not incorporated yet."""
+    if not root_run_id:
+        return []
+    with Session() as db:
+        return [dict(sample_id=item.sample_id, fixture=item.fixture, presses=item.presses,
+                     due=item.due, start=item.start, finish=item.finish, setup=item.setup,
+                     origin_run_id=item.run_id, origin_decision=item.origin_decision)
+                for item in presses.chain(db, root_run_id)
+                if item.sample_id not in known and item.run_id != run_id]
+
+
 def execute(job):
-    run_id, lease, parameter, rows = job
+    run_id, lease, parameter, rows, measurement, carried, root_run_id = job
+    known = {item["sample_id"] for item in carried}
     artifact = None
     result = None
     error = None
-    try:
-        result = verify_result(analyze(rows, parameter))
-        artifact = f"{run_id}-{lease}.csv"
-        path = ARTIFACTS / artifact
-        temporary = path.with_suffix(".tmp")
-        temporary.write_text("\ufeff" + render_csv(result["rows"], result_keys(), protect=True), encoding="utf-8")
-        temporary.replace(path)
-    except ValueError as exc:
-        error = str(exc)
-    except Exception:
-        log.exception("Run %s failed", run_id)
-        error = "计算或导出失败。请检查输入并重新提交。"
-    if error:
+    pending = list(carried)
+    budget = MAX_ATTEMPTS + 1
+    for _ in range(budget):
+        try:
+            result = verify_result(analyze(rows, parameter, measurement, pending))
+            error = None
+        except ValueError as exc:
+            result = None
+            error = str(exc)
+            break
+        except Exception:
+            log.exception("Run %s failed", run_id)
+            result = None
+            error = "计算或导出失败。请检查输入并重新提交。"
+            break
+        late = _late(root_run_id, known, run_id)
+        if not late:
+            break
+        pending = pending + late
+        known.update(item["sample_id"] for item in late)
+    else:
         result = None
+        error = "计算期间工票持续开压，请等本班稳定后重算。"
+    if result is not None:
+        try:
+            artifact = f"{run_id}-{lease}.csv"
+            path = ARTIFACTS / artifact
+            temporary = path.with_suffix(".tmp")
+            temporary.write_text("﻿" + render_csv(result["rows"], result_keys(), protect=True), encoding="utf-8")
+            temporary.replace(path)
+        except Exception:
+            log.exception("Run %s export failed", run_id)
+            result = None
+            error = "计算或导出失败。请检查输入并重新提交。"
     stage = Stage.FAILED.value if error else Stage.SUCCEEDED.value
     with Session.begin() as db:
+        if result is not None and _late(root_run_id, known, run_id):
+            result = None
+            artifact = None
+            error = LATE_MESSAGE
+            stage = Stage.FAILED.value
         change = db.execute(update(Run).where(Run.id == run_id, Run.lease == lease, Run.status == Stage.RUNNING.value).values(
-            status=stage, result=result, artifact=artifact if not error else None, error=error, finished_at=utcnow(),
+            status=stage, result=result, artifact=artifact if result is not None else None,
+            error=error, finished_at=utcnow(),
         ))
         if change.rowcount:
             record(db, "worker", f"run_{stage}", run_id)
-    if artifact and (error or not change.rowcount):
+    if artifact and (result is None or not change.rowcount):
         (ARTIFACTS / artifact).unlink(missing_ok=True)
